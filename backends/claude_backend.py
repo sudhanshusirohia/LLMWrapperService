@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from typing import AsyncIterator
+
+from backends.base import BackendBase
+from config import settings
+from models import (
+    ChatChoice,
+    ChatCompletionChunk,
+    ChatCompletionChunkChoice,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    DeltaMessage,
+    ModelListResponse,
+    ModelObject,
+    UsageInfo,
+)
+
+KNOWN_MODELS = [
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
+    "claude-3-5-sonnet-20241022",
+    "claude-3-5-haiku-20241022",
+    "opus",
+    "sonnet",
+    "haiku",
+]
+
+
+def _extract_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.text or "" for p in content if hasattr(p, "text"))
+    return ""
+
+
+def _format_messages(messages) -> tuple[str, str | None]:
+    """
+    Convert OpenAI messages list → (prompt_text, system_text).
+    Multi-turn is rendered as Human:/Assistant: turns.
+    """
+    system_parts: list[str] = []
+    conv_parts: list[str] = []
+
+    for msg in messages:
+        text = _extract_content(msg.content)
+        if msg.role == "system":
+            system_parts.append(text)
+        elif msg.role == "user":
+            conv_parts.append(f"Human: {text}")
+        elif msg.role == "assistant":
+            conv_parts.append(f"Assistant: {text}")
+
+    prompt = "\n\n".join(conv_parts)
+    system = "\n\n".join(system_parts) or None
+    return prompt, system
+
+
+def _build_cmd(bare_model: str, prompt: str, system: str | None, stream: bool) -> list[str]:
+    cmd = [
+        settings.claude_cli,
+        "-p", prompt,
+        "--no-session-persistence",
+        "--output-format", "stream-json" if stream else "json",
+    ]
+    if stream:
+        cmd += ["--include-partial-messages"]
+    if bare_model:
+        cmd += ["--model", bare_model]
+    if system:
+        cmd += ["--append-system-prompt", system]
+    return cmd
+
+
+def _parse_usage(u: dict) -> UsageInfo:
+    inp = u.get("input_tokens", 0)
+    out = u.get("output_tokens", 0)
+    return UsageInfo(prompt_tokens=inp, completion_tokens=out, total_tokens=inp + out)
+
+
+class ClaudeBackend(BackendBase):
+
+    async def chat(self, request: ChatCompletionRequest, bare_model: str) -> ChatCompletionResponse:
+        prompt, system = _format_messages(request.messages)
+        cmd = _build_cmd(bare_model, prompt, system, stream=False)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"claude CLI error (exit {proc.returncode}): {stderr.decode()[:500]}")
+
+        result_text = ""
+        usage = UsageInfo()
+
+        # Output is a single JSON object (the result)
+        raw = stdout.decode().strip()
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+                if event.get("type") == "result":
+                    result_text = event.get("result", "")
+                    usage = _parse_usage(event.get("usage", {}))
+                    break
+                elif event.get("type") == "assistant":
+                    # Fallback: grab text from message content
+                    for block in event.get("message", {}).get("content", []):
+                        if block.get("type") == "text":
+                            result_text += block.get("text", "")
+                    usage = _parse_usage(event.get("message", {}).get("usage", {}))
+            except json.JSONDecodeError:
+                continue
+
+        if not result_text:
+            result_text = raw  # last-resort fallback
+
+        return ChatCompletionResponse(
+            id=f"chatcmpl-{uuid.uuid4().hex}",
+            model=request.model,
+            choices=[ChatChoice(
+                message=ChatMessage(role="assistant", content=result_text),
+                finish_reason="stop",
+            )],
+            usage=usage,
+        )
+
+    async def chat_stream(
+        self, request: ChatCompletionRequest, bare_model: str
+    ) -> AsyncIterator[str]:
+        prompt, system = _format_messages(request.messages)
+        cmd = _build_cmd(bare_model, prompt, system, stream=True)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+
+        def _sse(delta: DeltaMessage, finish_reason=None, usage=None) -> str:
+            chunk = ChatCompletionChunk(
+                id=chunk_id,
+                created=created,
+                model=request.model,
+                choices=[ChatCompletionChunkChoice(
+                    index=0, delta=delta, finish_reason=finish_reason,
+                )],
+                usage=usage,
+            )
+            return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+
+        yield _sse(DeltaMessage(role="assistant"))
+
+        # claude -p --output-format stream-json --include-partial-messages emits NDJSON.
+        # Each "assistant" event may contain the *cumulative* text so far, so we track
+        # last_text and only emit the delta.
+        last_text = ""
+
+        async for raw_line in proc.stdout:
+            line = raw_line.decode().strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = event.get("type")
+
+            if etype == "assistant":
+                for block in event.get("message", {}).get("content", []):
+                    if block.get("type") == "text":
+                        full = block.get("text", "")
+                        delta = full[len(last_text):]
+                        if delta:
+                            yield _sse(DeltaMessage(content=delta))
+                        last_text = full
+
+            elif etype == "result":
+                usage = _parse_usage(event.get("usage", {}))
+                yield _sse(DeltaMessage(), finish_reason="stop", usage=usage)
+
+        await proc.wait()
+        yield "data: [DONE]\n\n"
+
+    async def list_models(self) -> ModelListResponse:
+        return ModelListResponse(data=[
+            ModelObject(id=f"claude/{m}", owned_by="anthropic")
+            for m in KNOWN_MODELS
+        ])
