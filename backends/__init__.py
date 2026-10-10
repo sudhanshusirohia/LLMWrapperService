@@ -7,11 +7,13 @@ from backends.base import BackendBase
 def _get_registry() -> dict[str, BackendBase]:
     from backends.claude_backend import ClaudeBackend
     from backends.codex_backend import CodexBackend
+    from backends.gemini_backend import GeminiBackend
     from backends.ollama_backend import OllamaBackend
 
     return {
         "claude": ClaudeBackend(),
         "codex": CodexBackend(),
+        "gemini": GeminiBackend(),
         "ollama": OllamaBackend(),
     }
 

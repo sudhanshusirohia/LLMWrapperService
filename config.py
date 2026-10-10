@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     default_backend: str = Field(default="claude", alias="DEFAULT_BACKEND")
     host: str = Field(default="127.0.0.1", alias="HOST")
     port: int = Field(default=8000, alias="PORT")
+    google_api_key: str = Field(default="", alias="GOOGLE_API_KEY")
+    gemini_model: str = Field(default="gemini-3.5-flash", alias="GEMINI_MODEL")
 
     model_config = {"env_file": ".env", "populate_by_name": True}
 
