@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import time
 import uuid
 from typing import AsyncIterator
@@ -20,6 +22,8 @@ from models import (
     ModelObject,
     UsageInfo,
 )
+
+logger = logging.getLogger(__name__)
 
 KNOWN_MODELS = [
     "claude-opus-4-6",
@@ -63,6 +67,26 @@ def _format_messages(messages) -> tuple[str, str | None]:
     return prompt, system
 
 
+async def _log_claude_env() -> None:
+    """Run diagnostic commands and log output before each claude -p invocation."""
+    debug_proc = await asyncio.create_subprocess_shell(
+        "which claude; whoami; echo $HOME; env | grep -i anthropic",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await debug_proc.communicate()
+    logger.debug("claude-env-debug: %s", out.decode().strip())
+    if err.strip():
+        logger.debug("claude-env-debug stderr: %s", err.decode().strip())
+
+
+def _clean_env() -> dict:
+    """Return os.environ without CLAUDECODE so nested claude CLI calls work."""
+    env = os.environ.copy()
+    env.pop("CLAUDECODE", None)
+    return env
+
+
 def _build_cmd(bare_model: str, prompt: str, system: str | None, stream: bool) -> list[str]:
     cmd = [
         settings.claude_cli,
@@ -91,15 +115,20 @@ class ClaudeBackend(BackendBase):
         prompt, system = _format_messages(request.messages)
         cmd = _build_cmd(bare_model, prompt, system, stream=False)
 
+        await _log_claude_env()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_clean_env(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
 
         if proc.returncode != 0:
-            raise RuntimeError(f"claude CLI error (exit {proc.returncode}): {stderr.decode()[:500]}")
+            raise RuntimeError(
+                f"claude CLI error (exit {proc.returncode}): "
+                f"stderr={stderr.decode()[:500]!r} stdout={stdout.decode()[:500]!r}"
+            )
 
         result_text = ""
         usage = UsageInfo()
@@ -144,10 +173,12 @@ class ClaudeBackend(BackendBase):
         prompt, system = _format_messages(request.messages)
         cmd = _build_cmd(bare_model, prompt, system, stream=True)
 
+        await _log_claude_env()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_clean_env(),
         )
 
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
