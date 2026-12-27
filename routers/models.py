@@ -4,24 +4,15 @@ import asyncio
 
 from fastapi import APIRouter
 
-from backends.claude_backend import ClaudeBackend
-from backends.codex_backend import CodexBackend
-from backends.ollama_backend import OllamaBackend
+from backends import _registry_instance
 from models import ModelListResponse
 
 router = APIRouter()
 
-_claude = ClaudeBackend()
-_codex = CodexBackend()
-_ollama = OllamaBackend()
-
-
 @router.get("/v1/models", response_model=ModelListResponse)
 async def list_models():
     results = await asyncio.gather(
-        _claude.list_models(),
-        _codex.list_models(),
-        _ollama.list_models(),
+        *(backend.list_models() for backend in _registry_instance().values()),
         return_exceptions=True,
     )
     all_models = []

@@ -23,7 +23,17 @@ from models import (
     UsageInfo,
 )
 
-KNOWN_MODELS = ["gpt-6-astra", "gpt-6.1-sol", "o3", "o4-mini", "o3-mini", "gpt-4.1", "gpt-4o"]
+KNOWN_MODELS = [
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+]
 
 
 def _extract_content(content) -> str:

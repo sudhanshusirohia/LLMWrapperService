@@ -23,9 +23,16 @@ from models import (
 )
 
 KNOWN_MODELS = [
+    "gemini-4-carbon",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-flash-latest",
 ]
 
 
