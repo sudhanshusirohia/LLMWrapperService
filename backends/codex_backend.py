@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import tempfile
@@ -8,6 +7,7 @@ import time
 import uuid
 from typing import AsyncIterator
 
+from backends import cli
 from backends.base import BackendBase
 from config import settings
 from models import (
@@ -68,11 +68,49 @@ def _format_messages(messages) -> str:
     return "\n\n".join(parts)
 
 
-def _build_cmd(bare_model: str, prompt: str, output_file: str) -> list[str]:
-    cmd = [settings.codex_cli, "exec", prompt, "-o", output_file, "--json"]
+# Everything that lets Codex act rather than write text.
+DISABLED = (
+    "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent",
+    "browser_use", "browser_use_external", "computer_use", "in_app_browser",
+    "image_generation", "view_image", "goals", "code_mode_host", "sleep_tool",
+)
+
+
+def _build_cmd(bare_model: str, output_file: str) -> list[str]:
+    cmd = [
+        settings.codex_cli, "exec", "-",  # the prompt arrives on stdin
+        "-o", output_file,
+        "--json",
+        "--ephemeral",  # keep no transcript in ~/.codex
+        "--ignore-user-config",  # no MCP servers or personal settings
+        "--ignore-rules",
+        "--skip-git-repo-check",  # it runs in an empty folder
+        "--sandbox", "read-only",
+        "--no-subagents",
+        "-c", 'web_search="disabled"',
+    ]
+    for feature in DISABLED:
+        cmd += ["--disable", feature]
     if bare_model:
         cmd += ["-m", bare_model]
     return cmd
+
+
+def _failure_reason(stdout: str, stderr: str) -> str:
+    """Pick the error message out of codex's JSON events, else fall back to stderr."""
+    reason = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "error":
+            reason = event.get("message") or reason
+        elif event.get("type") == "turn.failed":
+            reason = (event.get("error") or {}).get("message") or reason
+    return reason or stderr.strip()[-500:] or "no error output"
 
 
 class CodexBackend(BackendBase):
@@ -84,13 +122,13 @@ class CodexBackend(BackendBase):
             tmp_path = f.name
 
         try:
-            cmd = _build_cmd(bare_model, prompt, tmp_path)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+            cmd = _build_cmd(bare_model, tmp_path)
+            code, stdout, stderr = await cli.run(cmd, prompt, 180)
+            if code != 0:
+                raise RuntimeError(
+                    f"codex CLI error (exit {code}): "
+                    f"stderr={stderr[:500]!r} stdout={stdout[:500]!r}"
+                )
 
             # Prefer -o output file (just the last assistant message)
             result_text = ""
@@ -100,7 +138,7 @@ class CodexBackend(BackendBase):
 
             # Fallback: parse stdout JSON events
             if not result_text:
-                raw = stdout.decode().strip()
+                raw = stdout.strip()
                 for line in raw.splitlines():
                     line = line.strip()
                     if not line:
@@ -116,7 +154,7 @@ class CodexBackend(BackendBase):
                         # Plain text line — accumulate
                         result_text += line + "\n"
 
-            result_text = result_text.strip() or stdout.decode().strip()
+            result_text = result_text.strip() or stdout.strip()
 
         finally:
             try:

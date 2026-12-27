@@ -8,6 +8,7 @@ import time
 import uuid
 from typing import AsyncIterator
 
+from backends import cli
 from backends.base import BackendBase
 from config import settings
 from models import (
@@ -90,15 +91,19 @@ def _clean_env() -> dict:
     return env
 
 
-def _build_cmd(bare_model: str, prompt: str, system: str | None, stream: bool) -> list[str]:
+def _build_cmd(bare_model: str, system: str | None, stream: bool) -> list[str]:
     cmd = [
         settings.claude_cli,
-        "-p", prompt,
+        "-p",  # the prompt arrives on stdin
         "--no-session-persistence",
+        # Text only: no tools, MCP servers, hooks, skills or CLAUDE.md files.
+        "--tools", "",
+        "--strict-mcp-config",
+        "--safe-mode",
         "--output-format", "stream-json" if stream else "json",
     ]
     if stream:
-        cmd += ["--include-partial-messages"]
+        cmd += ["--verbose", "--include-partial-messages"]
     if bare_model:
         cmd += ["--model", bare_model]
     if system:
@@ -116,28 +121,22 @@ class ClaudeBackend(BackendBase):
 
     async def chat(self, request: ChatCompletionRequest, bare_model: str) -> ChatCompletionResponse:
         prompt, system = _format_messages(request.messages)
-        cmd = _build_cmd(bare_model, prompt, system, stream=False)
+        cmd = _build_cmd(bare_model, system, stream=False)
 
         await _log_claude_env()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_clean_env(),
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        code, stdout, stderr = await cli.run(cmd, prompt, 120, _clean_env())
 
-        if proc.returncode != 0:
+        if code != 0:
             raise RuntimeError(
-                f"claude CLI error (exit {proc.returncode}): "
-                f"stderr={stderr.decode()[:500]!r} stdout={stdout.decode()[:500]!r}"
+                f"claude CLI error (exit {code}): "
+                f"stderr={stderr[:500]!r} stdout={stdout[:500]!r}"
             )
 
         result_text = ""
         usage = UsageInfo()
 
         # Output is a single JSON object (the result)
-        raw = stdout.decode().strip()
+        raw = stdout.strip()
         for line in raw.splitlines():
             line = line.strip()
             if not line:
@@ -174,16 +173,9 @@ class ClaudeBackend(BackendBase):
         self, request: ChatCompletionRequest, bare_model: str
     ) -> AsyncIterator[str]:
         prompt, system = _format_messages(request.messages)
-        cmd = _build_cmd(bare_model, prompt, system, stream=True)
+        cmd = _build_cmd(bare_model, system, stream=True)
 
         await _log_claude_env()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=_clean_env(),
-        )
-
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
 
@@ -206,31 +198,36 @@ class ClaudeBackend(BackendBase):
         # last_text and only emit the delta.
         last_text = ""
 
-        async for raw_line in proc.stdout:
-            line = raw_line.decode().strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        async with cli.start(cmd, _clean_env()) as proc:
+            proc.stdin.write(prompt.encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
 
-            etype = event.get("type")
+            async for raw_line in proc.stdout:
+                line = raw_line.decode().strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
-            if etype == "assistant":
-                for block in event.get("message", {}).get("content", []):
-                    if block.get("type") == "text":
-                        full = block.get("text", "")
-                        delta = full[len(last_text):]
-                        if delta:
-                            yield _sse(DeltaMessage(content=delta))
-                        last_text = full
+                etype = event.get("type")
 
-            elif etype == "result":
-                usage = _parse_usage(event.get("usage", {}))
-                yield _sse(DeltaMessage(), finish_reason="stop", usage=usage)
+                if etype == "assistant":
+                    for block in event.get("message", {}).get("content", []):
+                        if block.get("type") == "text":
+                            full = block.get("text", "")
+                            delta = full[len(last_text):]
+                            if delta:
+                                yield _sse(DeltaMessage(content=delta))
+                            last_text = full
 
-        await proc.wait()
+                elif etype == "result":
+                    usage = _parse_usage(event.get("usage", {}))
+                    yield _sse(DeltaMessage(), finish_reason="stop", usage=usage)
+
+            await proc.wait()
         yield "data: [DONE]\n\n"
 
     async def list_models(self) -> ModelListResponse:
