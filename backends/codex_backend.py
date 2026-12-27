@@ -75,6 +75,23 @@ def _build_cmd(bare_model: str, prompt: str, output_file: str) -> list[str]:
     return cmd
 
 
+def _failure_reason(stdout: str, stderr: str) -> str:
+    """Pick the error message out of codex's JSON events, else fall back to stderr."""
+    reason = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "error":
+            reason = event.get("message") or reason
+        elif event.get("type") == "turn.failed":
+            reason = (event.get("error") or {}).get("message") or reason
+    return reason or stderr.strip()[-500:] or "no error output"
+
+
 class CodexBackend(BackendBase):
 
     async def chat(self, request: ChatCompletionRequest, bare_model: str) -> ChatCompletionResponse:
@@ -91,6 +108,12 @@ class CodexBackend(BackendBase):
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"codex CLI error (exit {proc.returncode}): "
+                    f"{_failure_reason(stdout.decode(), stderr.decode())}"
+                )
 
             # Prefer -o output file (just the last assistant message)
             result_text = ""
