@@ -130,6 +130,12 @@ class CodexBackend(BackendBase):
                     f"stderr={stderr[:500]!r} stdout={stdout[:500]!r}"
                 )
 
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"codex CLI error (exit {proc.returncode}): "
+                    f"{_failure_reason(stdout.decode(), stderr.decode())}"
+                )
+
             # Prefer -o output file (just the last assistant message)
             result_text = ""
             if os.path.exists(tmp_path):

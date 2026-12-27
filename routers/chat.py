@@ -26,9 +26,18 @@ async def chat_completions(request: ChatCompletionRequest):
     backend, bare_model = resolve(request.model)
 
     if request.stream:
+        stream = backend.chat_stream(request, bare_model)
+        # Fetch the first chunk before responding, so a backend that fails up
+        # front returns an HTTP error instead of a 200 with a broken stream.
+        try:
+            first_chunk = await anext(stream)
+        except Exception as exc:
+            _reraise_as_http(exc)
+
         async def event_generator():
             try:
-                async for chunk in backend.chat_stream(request, bare_model):
+                yield first_chunk
+                async for chunk in stream:
                     yield chunk
             except Exception as exc:
                 _reraise_as_http(exc)
