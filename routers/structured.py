@@ -28,6 +28,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
+from backends import cli
+from backends.claude_backend import _clean_env
+from backends.codex_backend import _build_cmd as _codex_cmd, _failure_reason
 from config import settings
 
 router = APIRouter()
@@ -46,49 +49,26 @@ def _split_model(model: str) -> tuple[str, str]:
     return "claude", model
 
 
-async def _run(cmd: list[str], stdin_bytes: bytes | None = None, timeout: int = 300) -> str:
-    """Run a subprocess and return stdout text, raising HTTPException on failure."""
+async def _run(cmd: list[str], prompt: str, env: dict | None = None, timeout: int = 300) -> tuple[int, str, str]:
+    """Run a CLI in an empty folder, turning launch failures into HTTP errors."""
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(input=stdin_bytes),
-            timeout=timeout,
-        )
+        return await cli.run(cmd, prompt, timeout, env)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail=f"{cmd[0]} CLI timed out after {timeout}s")
     except FileNotFoundError:
         raise HTTPException(status_code=503, detail=f"{cmd[0]} CLI not found: {cmd[0]!r}")
 
-    if proc.returncode != 0:
-        err = stderr.decode()[:600]
-        raise HTTPException(status_code=500, detail=f"{cmd[0]} CLI error (exit {proc.returncode}): {err}")
 
-    return stdout.decode()
-
-
-def _extract_result_from_ndjson(raw: str) -> str | None:
-    """Parse NDJSON output from claude and return the result text."""
-    fallback: str | None = None
+def _result_event(raw: str) -> dict:
+    """Return the final result event from claude's NDJSON output, or {}."""
     for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("type") == "result":
-            return event.get("result", "")
-        if event.get("type") == "assistant" and fallback is None:
-            for block in event.get("message", {}).get("content", []):
-                if block.get("type") == "text":
-                    fallback = block.get("text", "")
-    return fallback
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    return {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -122,24 +102,37 @@ async def _claude_structured(
     stdin_payload = json.dumps({
         "type": "user",
         "message": {"role": "user", "content": content_parts},
-    }).encode()
+    })
 
     cmd = [
         settings.claude_cli,
         "-p",
         "--input-format", "stream-json",
-        "--output-format", "json",
+        "--output-format", "stream-json",  # required with stream-json input
+        "--verbose",
         "--json-schema", schema_json,
         "--no-session-persistence",
+        # No tools, MCP servers, hooks, skills or CLAUDE.md files.
+        "--tools", "",
+        "--strict-mcp-config",
+        "--safe-mode",
         "--append-system-prompt", instructions,
     ]
     if bare_model:
         cmd += ["--model", bare_model]
 
-    raw = await _run(cmd, stdin_bytes=stdin_payload, timeout=300)
-    result_text = _extract_result_from_ndjson(raw)
+    code, stdout, stderr = await _run(cmd, stdin_payload, _clean_env())
+    result = _result_event(stdout)
 
-    if result_text is None:
+    if code != 0 or result.get("is_error"):
+        reason = result.get("result") or result.get("subtype") or stderr.strip()[-600:]
+        raise HTTPException(status_code=500, detail=f"claude CLI error (exit {code}): {reason}")
+
+    if result.get("structured_output") is not None:
+        return result["structured_output"]
+
+    result_text = result.get("result")
+    if not result_text:
         raise HTTPException(status_code=500, detail="claude CLI returned no result")
 
     try:
@@ -183,17 +176,13 @@ async def _codex_structured(
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as of:
             output_tmp = of.name
 
-        cmd = [
-            settings.codex_cli,
-            "exec", full_prompt,
-            "--output-schema", schema_tmp,
-            "-o", output_tmp,
-            "--json",
-        ]
-        if bare_model:
-            cmd += ["-m", bare_model]
-
-        await _run(cmd, stdin_bytes=None, timeout=300)
+        cmd = _codex_cmd(bare_model, output_tmp) + ["--output-schema", schema_tmp]
+        code, stdout, stderr = await _run(cmd, full_prompt)
+        if code != 0:
+            raise HTTPException(
+                status_code=500,
+                detail=f"codex CLI error (exit {code}): {_failure_reason(stdout, stderr)}",
+            )
 
         with open(output_tmp) as f:
             content = f.read().strip()

@@ -131,17 +131,24 @@ class GeminiBackend(BackendBase):
             )
             return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
 
-        yield _sse(DeltaMessage(role="assistant"))
+        # The opening chunk waits for Gemini to answer, so a rejected request
+        # fails before the response starts.
+        started = False
 
-        async for chunk in self._client.aio.models.generate_content_stream(
+        async for chunk in await self._client.aio.models.generate_content_stream(
             model=bare_model or settings.gemini_model,
             contents=contents,
             config=config,
         ):
+            if not started:
+                started = True
+                yield _sse(DeltaMessage(role="assistant"))
             text = chunk.text
             if text:
                 yield _sse(DeltaMessage(content=text))
 
+        if not started:
+            yield _sse(DeltaMessage(role="assistant"))
         yield _sse(DeltaMessage(), finish_reason="stop")
         yield "data: [DONE]\n\n"
 

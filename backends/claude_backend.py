@@ -191,7 +191,9 @@ class ClaudeBackend(BackendBase):
             )
             return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
 
-        yield _sse(DeltaMessage(role="assistant"))
+        opening = _sse(DeltaMessage(role="assistant"))
+        started = False
+        finished = False
 
         # claude -p --output-format stream-json --include-partial-messages emits NDJSON.
         # Each "assistant" event may contain the *cumulative* text so far, so we track
@@ -214,20 +216,39 @@ class ClaudeBackend(BackendBase):
 
                 etype = event.get("type")
 
+                # A failed call reports the error as assistant text, then in the result.
+                if etype == "assistant" and event.get("error"):
+                    continue
+                if etype == "result" and event.get("is_error"):
+                    reason = event.get("result") or event.get("subtype")
+                    raise RuntimeError(f"claude CLI error: {reason}")
+
                 if etype == "assistant":
                     for block in event.get("message", {}).get("content", []):
                         if block.get("type") == "text":
                             full = block.get("text", "")
                             delta = full[len(last_text):]
                             if delta:
+                                if not started:
+                                    started = True
+                                    yield opening
                                 yield _sse(DeltaMessage(content=delta))
                             last_text = full
 
                 elif etype == "result":
                     usage = _parse_usage(event.get("usage", {}))
+                    if not started:
+                        started = True
+                        yield opening
+                    finished = True
                     yield _sse(DeltaMessage(), finish_reason="stop", usage=usage)
 
             await proc.wait()
+            if not finished:
+                stderr = (await proc.stderr.read()).decode().strip()
+                raise RuntimeError(
+                    f"claude CLI error (exit {proc.returncode}): {stderr[-500:] or 'no result'}"
+                )
         yield "data: [DONE]\n\n"
 
     async def list_models(self) -> ModelListResponse:
