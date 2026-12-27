@@ -126,14 +126,7 @@ class CodexBackend(BackendBase):
             code, stdout, stderr = await cli.run(cmd, prompt, 180)
             if code != 0:
                 raise RuntimeError(
-                    f"codex CLI error (exit {code}): "
-                    f"stderr={stderr[:500]!r} stdout={stdout[:500]!r}"
-                )
-
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"codex CLI error (exit {proc.returncode}): "
-                    f"{_failure_reason(stdout.decode(), stderr.decode())}"
+                    f"codex CLI error (exit {code}): {_failure_reason(stdout, stderr)}"
                 )
 
             # Prefer -o output file (just the last assistant message)
